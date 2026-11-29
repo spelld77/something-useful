@@ -1025,6 +1025,8 @@ class MainWindow(QMainWindow):
         elif phase == "waiting":
             idle_seconds = int(progress.get("idle_seconds") or 0)
             status = f"응답 대기 {idle_seconds}초"
+        elif phase == "slow":
+            status = "저속 연결 · 서버 응답 확인 필요"
         elif phase == "retrying":
             retry_in = progress.get("retry_in_seconds")
             suffix = f" · {retry_in}초 후" if retry_in is not None else ""

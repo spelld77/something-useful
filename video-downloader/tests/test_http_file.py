@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import io
 import json
 import threading
 import time
 import unittest
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from videodownloader.config import FileDownloadConfig
 from videodownloader.engine.http_file import (
@@ -54,6 +58,15 @@ class DownloadHandler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
+        if self.path == "/brief-pause":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(PAYLOAD)))
+            self.end_headers()
+            self.wfile.write(PAYLOAD[:1024])
+            self.wfile.flush()
+            time.sleep(2.3)
+            self.wfile.write(PAYLOAD[1024:])
+            return
         if self.path in {"/file", "/range", "/stall-once"}:
             if self.path == "/stall-once":
                 with type(self).stall_lock:
@@ -98,6 +111,182 @@ class DownloadHandler(BaseHTTPRequestHandler):
 
 
 class HttpFileEngineTests(unittest.TestCase):
+    def test_recent_speed_recovers_and_slow_retry_is_opt_in(self) -> None:
+        clock = [100.0]
+
+        class TimedResponse:
+            def __init__(self, steps):
+                self.steps = iter(steps)
+
+            def read1(self, size):
+                step = next(self.steps, None)
+                if step is None:
+                    return b""
+                duration, count = step
+                clock[0] += duration
+                return b"x" * count
+
+        events = []
+        with patch("videodownloader.engine.http_file.time.monotonic", side_effect=lambda: clock[0]):
+            result = self._engine()._stream_response(
+                TimedResponse([(10, 1024)] + [(1, 1024 * 1024)] * 8),
+                self.directory / "speed.part",
+                self.directory / "speed.bin",
+                append=False,
+                initial_size=0,
+                total_bytes=None,
+                on_progress=events.append,
+                attempt=1,
+                max_attempts=1,
+            )
+        self.assertTrue(result.success)
+        self.assertGreater(events[-1]["speed_bytes"], 900 * 1024)
+
+        for recovery in (False, True):
+            events = []
+            with patch(
+                "videodownloader.engine.http_file.time.monotonic", side_effect=lambda: clock[0]
+            ):
+                result = self._engine()._stream_response(
+                    TimedResponse([(1, 1024)] * 35),
+                    self.directory / "slow.part",
+                    self.directory / "slow.bin",
+                    append=False,
+                    initial_size=0,
+                    total_bytes=None,
+                    on_progress=events.append,
+                    attempt=1,
+                    max_attempts=2,
+                    recover_slow=recovery,
+                )
+            self.assertEqual(result.success, not recovery)
+            if recovery:
+                self.assertEqual(result.error_kind, ErrorKind.NETWORK_TRANSIENT)
+            else:
+                self.assertTrue(any(e.get("phase") == "slow" for e in events))
+
+    def test_pause_over_two_seconds_keeps_original_connection(self) -> None:
+        events = []
+        result = self._engine().download(
+            Job(f"{self.base_url}/brief-pause", mode="file"), on_progress=events.append
+        )
+        self.assertTrue(result.success)
+        self.assertEqual(result.output_path.read_bytes(), PAYLOAD)
+        self.assertFalse(any(e.get("phase") == "retrying" for e in events))
+
+    def test_unvalidated_partial_and_changed_416_restart_safely(self) -> None:
+        url = "https://example.com/data"
+        fingerprint = url_fingerprint(url)
+        part = self.directory / f".file-{fingerprint[:20]}.part"
+        meta = self.directory / f".file-{fingerprint[:20]}.json"
+
+        class Response:
+            status = 200
+            headers = {"Content-Length": "4", "ETag": '"new"'}
+
+            def __init__(self):
+                self.data = io.BytesIO(b"NEW!")
+
+            def geturl(self):
+                return url
+
+            def read1(self, size):
+                return self.data.read(size)
+
+            def close(self):
+                pass
+
+        for etag in ("", '"old"'):
+            part.write_bytes(b"OLD!")
+            meta.write_text(
+                json.dumps(
+                    {
+                        "url_hash": fingerprint,
+                        "etag": etag,
+                        "filename": "data.bin",
+                        "total_bytes": 4,
+                    }
+                )
+            )
+            engine = HttpFileEngine(
+                FileDownloadConfig(save_dir=self.directory, retries=1),
+                FilenameRegistry(self.directory),
+                SpaceReservation(self.directory),
+            )
+            with patch("videodownloader.engine.http_file.build_opener") as opener:
+                opener.return_value.open.side_effect = (
+                    [
+                        HTTPError(
+                            url,
+                            416,
+                            "range",
+                            {"Content-Range": "bytes */4", "ETag": '"new"'},
+                            io.BytesIO(),
+                        ),
+                        Response(),
+                    ]
+                    if etag
+                    else [Response()]
+                )
+                result = engine.download(Job(url, mode="file"))
+                self.assertTrue(result.success)
+                self.assertEqual(result.output_path.read_bytes(), b"NEW!")
+                if not etag:
+                    self.assertIsNone(
+                        opener.return_value.open.call_args.args[0].get_header("Range")
+                    )
+
+    def test_partial_response_requires_matching_validator_and_total(self) -> None:
+        engine = self._engine()
+        metadata = {"etag": '"a"', "total_bytes": 8}
+        for headers in (
+            {"Content-Range": "bytes 4-7/8"},
+            {"Content-Range": "bytes 4-7/8", "ETag": '"b"'},
+            {"Content-Range": "bytes 4-8/9", "ETag": '"a"'},
+        ):
+            self.assertFalse(
+                engine._valid_partial_response(SimpleNamespace(headers=headers), 4, metadata)
+            )
+        self.assertEqual(engine._resume_validator({"etag": 'W/"weak"'}), "")
+
+    def test_chunked_disconnect_is_retried(self) -> None:
+        class Broken:
+            status = 200
+            headers = {}
+
+            def geturl(self):
+                return "https://example.com/file"
+
+            def read1(self, size):
+                raise IncompleteRead(b"cut")
+
+            def close(self):
+                pass
+
+        engine = HttpFileEngine(
+            FileDownloadConfig(save_dir=self.directory, retries=1),
+            FilenameRegistry(self.directory),
+            SpaceReservation(self.directory),
+        )
+        with (
+            patch("videodownloader.engine.http_file.build_opener") as opener,
+            patch.object(engine, "_retry_wait"),
+        ):
+            opener.return_value.open.side_effect = [Broken(), Broken()]
+            result = engine.download(Job("https://example.com/file", mode="file"))
+            self.assertEqual(result.error_kind, ErrorKind.NETWORK_TRANSIENT)
+            self.assertEqual(opener.return_value.open.call_count, 2)
+
+    def test_written_bytes_are_removed_from_space_reservation(self) -> None:
+        space = SpaceReservation(self.directory)
+        with patch(
+            "videodownloader.engine.http_file.shutil.disk_usage",
+            side_effect=[SimpleNamespace(free=100), SimpleNamespace(free=40)],
+        ):
+            self.assertTrue(space.reserve(60))
+            space.release(60)
+            self.assertTrue(space.reserve(30))
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), DownloadHandler)

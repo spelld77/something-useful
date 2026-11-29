@@ -10,9 +10,11 @@ import socket
 import threading
 import time
 import unicodedata
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from email.message import Message
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlsplit
@@ -25,8 +27,9 @@ from videodownloader.models import DownloadResult, ErrorKind, Job, ProbeResult
 from videodownloader.storage.history import url_fingerprint
 
 CHUNK_SIZE = 256 * 1024
-READ_POLL_SECONDS = 2.0
 PROGRESS_EMIT_INTERVAL_SECONDS = 0.25
+SLOW_SECONDS = 30.0
+SLOW_BYTES_PER_SECOND = 32 * 1024
 INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 RESERVED_NAMES = {
     "CON",
@@ -164,6 +167,8 @@ class HttpFileEngine:
         with self._response_lock:
             response = self._response
         if response is not None:
+            with suppress(AttributeError, OSError):
+                response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
             with suppress(OSError):
                 response.close()  # type: ignore[attr-defined]
 
@@ -214,11 +219,10 @@ class HttpFileEngine:
                 "Accept-Encoding": "identity",
                 "User-Agent": "VideoDownloader/0.5 (Windows file batch)",
             }
-            if resume_size and metadata:
+            validator = self._resume_validator(metadata)
+            if resume_size and validator:
                 headers["Range"] = f"bytes={resume_size}-"
-                validator = str(metadata.get("etag") or metadata.get("last_modified") or "")
-                if validator:
-                    headers["If-Range"] = validator
+                headers["If-Range"] = validator
 
             try:
                 request = Request(url, headers=headers, method="GET")
@@ -248,7 +252,13 @@ class HttpFileEngine:
                         ),
                     )
 
-                append = status == 206 and resume_size > 0
+                append = status == 206 and "Range" in headers
+                if status == 206 and not append:
+                    return DownloadResult(
+                        False,
+                        error_kind=ErrorKind.SIZE_MISMATCH,
+                        message="요청하지 않은 부분 응답을 받아 중단했습니다.",
+                    )
                 total_bytes = self._response_total(response, status, resume_size)
                 if append and not self._valid_partial_response(response, resume_size, metadata):
                     response.close()
@@ -279,6 +289,13 @@ class HttpFileEngine:
                         message=(f"저장 공간이 부족합니다. 필요한 공간: {format_bytes(remaining)}"),
                     )
                 try:
+
+                    def written(count: int) -> None:
+                        nonlocal remaining
+                        consumed = min(remaining, count)
+                        remaining -= consumed
+                        self.space.release(consumed)
+
                     metadata = {
                         "url_hash": fingerprint,
                         "filename": output_path.name,
@@ -297,6 +314,13 @@ class HttpFileEngine:
                         on_progress=on_progress,
                         attempt=attempt,
                         max_attempts=attempts,
+                        on_written=written,
+                        recover_slow=(
+                            attempt == 1
+                            and attempts > 1
+                            and bool(self._resume_validator(metadata))
+                            and response.headers.get("Accept-Ranges", "").lower() == "bytes"
+                        ),
                     )
                 finally:
                     with suppress(OSError):
@@ -318,7 +342,12 @@ class HttpFileEngine:
                     self._response = None
                 if exc.code == 416 and part_path.exists():
                     total = self._unsatisfied_total(exc.headers.get("Content-Range", ""))
-                    if total is not None and total == part_path.stat().st_size:
+                    if (
+                        total is not None
+                        and total == part_path.stat().st_size
+                        and "Range" in headers
+                        and self._validator_matches(exc.headers, metadata)
+                    ):
                         filename = str(metadata.get("filename") or "download.bin")
                         output_path = output_path or self.registry.reserve(filename)
                         with suppress(OSError):
@@ -334,7 +363,13 @@ class HttpFileEngine:
                     metadata_path.unlink(missing_ok=True)
                     with suppress(OSError):
                         exc.close()
-                    return self.download(job, on_progress=on_progress)
+                    metadata = {}
+                    last_result = DownloadResult(
+                        False,
+                        error_kind=ErrorKind.SIZE_MISMATCH,
+                        message="부분 파일을 검증할 수 없어 다시 시작합니다.",
+                    )
+                    continue
                 last_result = self._http_error_result(exc.code)
                 with suppress(OSError):
                     exc.close()
@@ -346,9 +381,7 @@ class HttpFileEngine:
                     on_progress,
                     attempts,
                 )
-            except (URLError, TimeoutError, OSError) as exc:
-                with self._response_lock:
-                    self._response = None
+            except (URLError, HTTPException, TimeoutError, OSError) as exc:
                 if self._cancel_requested.is_set():
                     return self._cancelled_result()
                 kind = (
@@ -388,12 +421,16 @@ class HttpFileEngine:
         on_progress: ProgressCallback | None,
         attempt: int,
         max_attempts: int,
+        on_written: Callable[[int], None] | None = None,
+        recover_slow: bool = False,
     ) -> DownloadResult:
         downloaded = initial_size
         started = time.monotonic()
         last_data_at = started
         last_progress_at = started
         last_reported_bytes = initial_size
+        samples: deque[tuple[float, int]] = deque([(started, initial_size)])
+        slow_since: float | None = None
         mode = "ab" if append else "wb"
         try:
             with part_path.open(mode) as output:
@@ -430,19 +467,38 @@ class HttpFileEngine:
                                     "도착하지 않아 연결을 다시 시도합니다."
                                 ),
                             )
-                        continue
+                        return DownloadResult(
+                            False,
+                            error_kind=ErrorKind.NETWORK_TRANSIENT,
+                            message="응답 제한시간이 지나 연결을 다시 시도합니다.",
+                        )
                     if not chunk:
                         break
                     last_data_at = time.monotonic()
                     output.write(chunk)
                     downloaded += len(chunk)
+                    if on_written is not None:
+                        on_written(len(chunk))
                     now = time.monotonic()
                     if now - last_progress_at < PROGRESS_EMIT_INTERVAL_SECONDS and (
                         total_bytes is None or downloaded < total_bytes
                     ):
                         continue
-                    elapsed = max(0.001, now - started)
-                    speed_value = max(0.0, (downloaded - initial_size) / elapsed)
+                    samples.append((now, downloaded))
+                    while len(samples) > 2 and samples[1][0] <= now - 5.0:
+                        samples.popleft()
+                    speed_value = (downloaded - samples[0][1]) / max(0.001, now - samples[0][0])
+                    if speed_value < SLOW_BYTES_PER_SECOND:
+                        slow_since = slow_since if slow_since is not None else now
+                    else:
+                        slow_since = None
+                    slow = slow_since is not None and now - slow_since >= SLOW_SECONDS
+                    if slow and recover_slow and (total_bytes is None or downloaded < total_bytes):
+                        return DownloadResult(
+                            False,
+                            error_kind=ErrorKind.NETWORK_TRANSIENT,
+                            message="장시간 저속 연결을 이어받기로 한 번 복구합니다.",
+                        )
                     remaining = (
                         max(0, total_bytes - downloaded) if total_bytes is not None else None
                     )
@@ -453,7 +509,7 @@ class HttpFileEngine:
                     )
                     self._emit_progress(
                         on_progress,
-                        phase="downloading",
+                        phase="slow" if slow else "downloading",
                         filename=output_path.name,
                         downloaded_bytes=downloaded,
                         total_bytes=total_bytes,
@@ -468,8 +524,10 @@ class HttpFileEngine:
                     last_progress_at = now
                     last_reported_bytes = downloaded
                 if downloaded != last_reported_bytes:
-                    elapsed = max(0.001, time.monotonic() - started)
-                    speed_value = max(0.0, (downloaded - initial_size) / elapsed)
+                    now = time.monotonic()
+                    while len(samples) > 2 and samples[1][0] <= now - 5.0:
+                        samples.popleft()
+                    speed_value = (downloaded - samples[0][1]) / max(0.001, now - samples[0][0])
                     remaining = (
                         max(0, total_bytes - downloaded) if total_bytes is not None else None
                     )
@@ -493,10 +551,20 @@ class HttpFileEngine:
                         max_attempts=max_attempts,
                     )
                 output.flush()
-        except OSError as exc:
+        except IncompleteRead as exc:
+            return DownloadResult(
+                False,
+                error_kind=ErrorKind.NETWORK_TRANSIENT,
+                message=f"전송이 중간에 끊겼습니다 ({len(exc.partial)} bytes).",
+            )
+        except (HTTPException, OSError) as exc:
             if self._cancel_requested.is_set():
                 return self._cancelled_result()
-            kind = ErrorKind.DISK_FULL if exc.errno == errno.ENOSPC else ErrorKind.NETWORK_TRANSIENT
+            kind = (
+                ErrorKind.DISK_FULL
+                if getattr(exc, "errno", None) == errno.ENOSPC
+                else ErrorKind.NETWORK_TRANSIENT
+            )
             return DownloadResult(False, error_kind=kind, message=self._network_message(kind))
 
         actual_size = part_path.stat().st_size
@@ -563,9 +631,26 @@ class HttpFileEngine:
         match = CONTENT_RANGE.fullmatch(content_range.strip())
         if match is None or int(match.group(1)) != resume_size:
             return False
-        old_etag = str(metadata.get("etag") or "")
-        new_etag = str(response.headers.get("ETag", ""))  # type: ignore[attr-defined]
-        return not (old_etag and new_etag and old_etag != new_etag)
+        if int(match.group(2)) < resume_size:
+            return False
+        old_total = metadata.get("total_bytes")
+        if old_total is not None and match.group(3) != str(old_total):
+            return False
+        return HttpFileEngine._validator_matches(response.headers, metadata)
+
+    @staticmethod
+    def _resume_validator(metadata: dict[str, object]) -> str:
+        etag = str(metadata.get("etag") or "")
+        if etag and not etag.startswith("W/"):
+            return etag
+        return str(metadata.get("last_modified") or "")
+
+    @staticmethod
+    def _validator_matches(headers: object, metadata: dict[str, object]) -> bool:
+        validator = HttpFileEngine._resume_validator(metadata)
+        etag = str(metadata.get("etag") or "")
+        name = "ETag" if etag and not etag.startswith("W/") else "Last-Modified"
+        return bool(validator) and headers.get(name, "") == validator
 
     @staticmethod
     def _unsatisfied_total(value: str) -> int | None:
@@ -575,7 +660,7 @@ class HttpFileEngine:
     def _set_read_timeout(self, response: object) -> None:
         with suppress(AttributeError, OSError):
             response.fp.raw._sock.settimeout(  # type: ignore[attr-defined]
-                min(READ_POLL_SECONDS, float(self.settings.read_timeout_seconds))
+                float(self.settings.read_timeout_seconds)
             )
 
     def _retry_wait(
