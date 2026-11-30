@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from videodownloader.config import FileDownloadConfig
@@ -208,11 +208,7 @@ class HttpFileEngineTests(unittest.TestCase):
                     }
                 )
             )
-            engine = HttpFileEngine(
-                FileDownloadConfig(save_dir=self.directory, retries=1),
-                FilenameRegistry(self.directory),
-                SpaceReservation(self.directory),
-            )
+            engine = self._engine()
             with patch("videodownloader.engine.http_file.build_opener") as opener:
                 opener.return_value.open.side_effect = (
                     [
@@ -235,6 +231,86 @@ class HttpFileEngineTests(unittest.TestCase):
                     self.assertIsNone(
                         opener.return_value.open.call_args.args[0].get_header("Range")
                     )
+
+    def test_invalid_range_falls_back_to_full_get_with_zero_retries(self) -> None:
+        url = "https://example.com/data"
+        fingerprint = url_fingerprint(url)
+        part = self.directory / f".file-{fingerprint[:20]}.part"
+        meta = part.with_suffix(".json")
+        for content_range, length in (
+            ("bytes 4-7/*", "2"),
+            ("bytes 4-5/8", "4"),
+            ("bytes 4-8/8", "5"),
+            ("bytes 4-7/8", "2"),
+        ):
+            with self.subTest(content_range=content_range, length=length):
+                part.write_bytes(b"OLD!")
+                meta.write_text(json.dumps({"url_hash": fingerprint, "etag": '"a"'}))
+                partial = Mock(
+                    status=206,
+                    headers={
+                        "Content-Range": content_range,
+                        "Content-Length": length,
+                        "ETag": '"a"',
+                    },
+                )
+                partial.geturl.return_value = url
+                full = Mock(status=200, headers={"Content-Length": "8", "ETag": '"a"'})
+                full.geturl.return_value = url
+                full.read1.side_effect = [b"new file", b""]
+                with patch("videodownloader.engine.http_file.build_opener") as opener:
+                    get = opener.return_value.open
+                    get.side_effect = [partial, full]
+                    result = self._engine().download(Job(url, mode="file"))
+                self.assertTrue(result.success)
+                self.assertEqual(result.output_path.read_bytes(), b"new file")
+                self.assertEqual(
+                    [c.args[0].get_header("Range") for c in get.call_args_list], ["bytes=4-", None]
+                )
+                partial.read1.assert_not_called()
+
+    def test_restart_interrupted_after_writing_new_validator(self) -> None:
+        url = f"{self.base_url}/file"
+        fingerprint = url_fingerprint(url)
+        part = self.directory / f".file-{fingerprint[:20]}.part"
+        part.write_bytes(b"OLD!")
+        meta = part.with_suffix(".json")
+        meta.write_text(json.dumps({"url_hash": fingerprint, "etag": '"old"'}))
+        engine = self._engine()
+
+        def interrupt(path, metadata):
+            HttpFileEngine._write_metadata(path, metadata)
+            raise InterruptedError()
+
+        with patch.object(engine, "_write_metadata", side_effect=interrupt):
+            result = engine.download(Job(url, mode="file"))
+        self.assertFalse(result.success)
+        self.assertEqual(json.loads(meta.read_text(encoding="utf-8"))["etag"], '"test-etag"')
+        self.assertFalse(part.exists())
+        result = self._engine().download(Job(url, mode="file"))
+        self.assertEqual(result.output_path.read_bytes(), PAYLOAD)
+
+    def test_cancel_during_final_read_keeps_unknown_length_file_partial(self) -> None:
+        url = "https://example.com/data.bin"
+        engine = self._engine()
+        response = Mock(status=200, headers={})
+        response.geturl.return_value = url
+        chunks = iter([b"first chunk", b""])
+
+        def read(size):
+            chunk = next(chunks)
+            if not chunk:
+                engine.cancel()
+            return chunk
+
+        response.read1.side_effect = read
+        with patch("videodownloader.engine.http_file.build_opener") as opener:
+            opener.return_value.open.return_value = response
+            result = engine.download(Job(url, mode="file"))
+        self.assertEqual(result.error_kind, ErrorKind.CANCELLED)
+        self.assertFalse((self.directory / "data.bin").exists())
+        self.assertEqual(next(self.directory.glob("*.part")).read_bytes(), b"first chunk")
+        response.close.assert_called_once()
 
     def test_partial_response_requires_matching_validator_and_total(self) -> None:
         engine = self._engine()

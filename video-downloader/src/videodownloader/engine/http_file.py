@@ -169,8 +169,6 @@ class HttpFileEngine:
         if response is not None:
             with suppress(AttributeError, OSError):
                 response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
-            with suppress(OSError):
-                response.close()  # type: ignore[attr-defined]
 
     def download(
         self,
@@ -205,7 +203,8 @@ class HttpFileEngine:
         attempts = self.settings.retries + 1
         last_result: DownloadResult | None = None
 
-        for attempt in range(1, attempts + 1):
+        attempt = 1
+        while attempt <= attempts:
             if self._cancel_requested.is_set():
                 return self._cancelled_result()
             self._emit_progress(
@@ -229,6 +228,8 @@ class HttpFileEngine:
                 response = opener.open(request, timeout=self.settings.connect_timeout_seconds)
                 with self._response_lock:
                     self._response = response
+                if self._cancel_requested.is_set():
+                    return self._cancelled_result()
                 self._set_read_timeout(response)
                 status = int(getattr(response, "status", 200))
                 final_url = validate_url(response.geturl())
@@ -259,18 +260,13 @@ class HttpFileEngine:
                         error_kind=ErrorKind.SIZE_MISMATCH,
                         message="요청하지 않은 부분 응답을 받아 중단했습니다.",
                     )
-                total_bytes = self._response_total(response, status, resume_size)
                 if append and not self._valid_partial_response(response, resume_size, metadata):
-                    response.close()
                     part_path.unlink(missing_ok=True)
                     metadata_path.unlink(missing_ok=True)
                     metadata = {}
-                    last_result = DownloadResult(
-                        False,
-                        error_kind=ErrorKind.SIZE_MISMATCH,
-                        message="이어받기 응답이 기존 부분 파일과 일치하지 않아 다시 시작합니다.",
-                    )
+                    # The next request is a full GET in the same attempt.
                     continue
+                total_bytes = self._response_total(response, status)
 
                 if output_path is None:
                     saved_name = str(metadata.get("filename") or "")
@@ -303,6 +299,9 @@ class HttpFileEngine:
                         "last_modified": response.headers.get("Last-Modified", ""),
                         "total_bytes": total_bytes,
                     }
+                    if not append:
+                        # A restart must never pair old bytes with the new validator.
+                        part_path.unlink(missing_ok=True)
                     self._write_metadata(metadata_path, metadata)
                     result = self._stream_response(
                         response,
@@ -335,17 +334,22 @@ class HttpFileEngine:
                 last_result = result
                 if result.error_kind == ErrorKind.CANCELLED:
                     return result
+                if result.error_kind == ErrorKind.DISK_FULL:
+                    return result
                 if attempt < attempts:
                     self._retry_wait(attempt, None, on_progress, attempts)
             except HTTPError as exc:
                 with self._response_lock:
                     self._response = None
-                if exc.code == 416 and part_path.exists():
+                if self._cancel_requested.is_set():
+                    exc.close()
+                    return self._cancelled_result()
+                if exc.code == 416 and "Range" in headers and part_path.exists():
                     total = self._unsatisfied_total(exc.headers.get("Content-Range", ""))
                     if (
                         total is not None
                         and total == part_path.stat().st_size
-                        and "Range" in headers
+                        and metadata.get("total_bytes") in (None, total)
                         and self._validator_matches(exc.headers, metadata)
                     ):
                         filename = str(metadata.get("filename") or "download.bin")
@@ -364,11 +368,6 @@ class HttpFileEngine:
                     with suppress(OSError):
                         exc.close()
                     metadata = {}
-                    last_result = DownloadResult(
-                        False,
-                        error_kind=ErrorKind.SIZE_MISMATCH,
-                        message="부분 파일을 검증할 수 없어 다시 시작합니다.",
-                    )
                     continue
                 last_result = self._http_error_result(exc.code)
                 with suppress(OSError):
@@ -402,6 +401,7 @@ class HttpFileEngine:
                 if response is not None:
                     with suppress(OSError):
                         response.close()  # type: ignore[attr-defined]
+            attempt += 1
 
         return last_result or DownloadResult(
             False,
@@ -443,6 +443,8 @@ class HttpFileEngine:
                             read(CHUNK_SIZE) if callable(read) else response.read(CHUNK_SIZE)  # type: ignore[attr-defined]
                         )
                     except OSError as exc:
+                        if self._cancel_requested.is_set():
+                            return self._cancelled_result()
                         if not self._is_timeout_error(exc):
                             raise
                         idle_seconds = time.monotonic() - last_data_at
@@ -552,6 +554,8 @@ class HttpFileEngine:
                     )
                 output.flush()
         except IncompleteRead as exc:
+            if self._cancel_requested.is_set():
+                return self._cancelled_result()
             return DownloadResult(
                 False,
                 error_kind=ErrorKind.NETWORK_TRANSIENT,
@@ -567,6 +571,8 @@ class HttpFileEngine:
             )
             return DownloadResult(False, error_kind=kind, message=self._network_message(kind))
 
+        if self._cancel_requested.is_set():
+            return self._cancelled_result()
         actual_size = part_path.stat().st_size
         if total_bytes is not None and actual_size != total_bytes:
             return DownloadResult(
@@ -595,7 +601,7 @@ class HttpFileEngine:
             return {}
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return {}
         if not isinstance(payload, dict) or payload.get("url_hash") != fingerprint:
             return {}
@@ -610,15 +616,14 @@ class HttpFileEngine:
         )
 
     @staticmethod
-    def _response_total(response: object, status: int, resume_size: int) -> int | None:
+    def _response_total(response: object, status: int) -> int | None:
         content_range = response.headers.get("Content-Range", "")  # type: ignore[attr-defined]
         match = CONTENT_RANGE.fullmatch(content_range.strip())
         if status == 206 and match and match.group(3) != "*":
             return int(match.group(3))
         raw_length = response.headers.get("Content-Length")  # type: ignore[attr-defined]
-        if raw_length and raw_length.isdigit():
-            length = int(raw_length)
-            return resume_size + length if status == 206 else length
+        if raw_length and raw_length.isascii() and raw_length.isdigit():
+            return int(raw_length)
         return None
 
     @staticmethod
@@ -631,7 +636,13 @@ class HttpFileEngine:
         match = CONTENT_RANGE.fullmatch(content_range.strip())
         if match is None or int(match.group(1)) != resume_size:
             return False
-        if int(match.group(2)) < resume_size:
+        end = int(match.group(2))
+        if match.group(3) == "*" or end < resume_size or end + 1 != int(match.group(3)):
+            return False
+        length = response.headers.get("Content-Length")
+        if length is not None and (
+            not length.isascii() or not length.isdigit() or int(length) != end - resume_size + 1
+        ):
             return False
         old_total = metadata.get("total_bytes")
         if old_total is not None and match.group(3) != str(old_total):
