@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QTimer, QUrl, Slot
+from PySide6.QtCore import Qt, QTimer, QUrl, Slot
 from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -52,6 +53,13 @@ from videodownloader.engine.ytdlp_process import (
     compact_format_rows,
     redact_sensitive,
     validate_url,
+)
+from videodownloader.file_tools import (
+    FileSession,
+    can_power_off,
+    disk_free,
+    manage_partials,
+    power_countdown,
 )
 from videodownloader.gui_workers import (
     BatchThread,
@@ -113,7 +121,7 @@ def parse_url_text(text: str) -> tuple[tuple[str, ...], tuple[int, ...], int]:
             continue
         try:
             normalized = validate_url(value)
-        except DownloadError:
+        except (DownloadError, ValueError):
             invalid.append(line_number)
             continue
         if normalized in seen:
@@ -159,8 +167,18 @@ def format_url_for_display(url: str, *, max_length: int = 88) -> str:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, session_path: Path | None = None) -> None:
         super().__init__()
+        self._session_path = session_path
+        self._forced_urls: set[str] = set()
+        self._completed_urls: set[str] = set()
+        self._run_indices: dict[int, int] = {}
+        self._outputs: dict[int, Path] = {}
+        self._power_pending = ""
+        self._session_timer = QTimer(self)
+        self._session_timer.setSingleShot(True)
+        self._session_timer.setInterval(600)
+        self._session_timer.timeout.connect(self._save_session)
         self.base_settings = settings
         self.worker: OperationThread | None = None
         self._batch_index = 0
@@ -189,6 +207,12 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._apply_style()
         self._initial_state()
+        self._restore_session()
+        self.file_urls.textChanged.connect(self._draft_changed)
+        self.file_save_dir_edit.textChanged.connect(self._schedule_session)
+        self.file_concurrency.valueChanged.connect(self._schedule_session)
+        self.file_resume_checkbox.toggled.connect(self._schedule_session)
+        self._refresh_disk()
 
     def _build_ui(self) -> None:
         root = QWidget(self)
@@ -311,11 +335,18 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(12, 14, 12, 12)
 
         heading = QHBoxLayout()
-        heading.addWidget(QLabel("파일 URL 목록 · 한 줄에 하나씩 입력"))
+        self.file_expand = QPushButton("주소 접기")
+        self.file_expand.setCheckable(True)
+        self.file_expand.toggled.connect(self._toggle_addresses)
+        heading.addWidget(self.file_expand)
         heading.addStretch()
+        paste = QPushButton("클립보드 추가")
+        paste.clicked.connect(self._paste_files)
+        heading.addWidget(paste)
         load_button = QPushButton("TXT 불러오기")
         load_button.clicked.connect(self.load_file_url_list)
         clear_button = QPushButton("비우기")
+        clear_button.clicked.connect(lambda: self.file_expand.setChecked(False))
         clear_button.clicked.connect(lambda: self.file_urls.clear())
         heading.addWidget(load_button)
         heading.addWidget(clear_button)
@@ -337,11 +368,12 @@ class MainWindow(QMainWindow):
 
         options = QGridLayout()
         self.file_save_dir_edit = QLineEdit(str(self.base_settings.file_download.save_dir))
-        file_browse_button = QPushButton("찾아보기")
-        file_browse_button.clicked.connect(self.choose_file_save_dir)
+        self.file_browse_button = QPushButton("찾아보기")
+        self.file_browse_button.clicked.connect(self.choose_file_save_dir)
         options.addWidget(QLabel("저장 폴더"), 0, 0)
         options.addWidget(self.file_save_dir_edit, 0, 1, 1, 3)
-        options.addWidget(file_browse_button, 0, 4)
+        options.addWidget(self.file_browse_button, 0, 4)
+        self.file_save_dir_edit.editingFinished.connect(self._refresh_disk)
 
         self.file_concurrency = QSpinBox()
         self.file_concurrency.setRange(1, 4)
@@ -353,11 +385,21 @@ class MainWindow(QMainWindow):
         self.file_resume_checkbox.setChecked(self.base_settings.file_download.resume_partial)
         options.addWidget(QLabel("동시 다운로드"), 1, 0)
         options.addWidget(self.file_concurrency, 1, 1)
-        options.addWidget(self.file_resume_checkbox, 1, 2, 1, 3)
+        options.addWidget(self.file_resume_checkbox, 1, 2)
+        self.file_power = QComboBox()
+        self.file_power.addItem("완료 후 대기", "")
+        self.file_power.addItem("완료 후 절전", "sleep")
+        self.file_power.addItem("완료 후 PC 종료", "shutdown")
+        self.file_power.setToolTip(
+            "전체 목록 성공 시 60초 후 실행합니다. 이번 작업에만 적용됩니다."
+        )
+        options.addWidget(self.file_power, 1, 3)
+        self.file_disk = QLabel()
+        options.addWidget(self.file_disk, 1, 4)
         layout.addLayout(options)
 
         button_row = QHBoxLayout()
-        self.file_retry_button = QPushButton("실패 항목 다시 시도")
+        self.file_retry_button = QPushButton("실패 재시도")
         self.file_retry_button.setEnabled(False)
         self.file_retry_button.clicked.connect(self.retry_failed_files)
         self.file_clear_completed_button = QPushButton("완료 항목 지우기")
@@ -374,6 +416,10 @@ class MainWindow(QMainWindow):
         self.file_batch_button.setObjectName("primaryButton")
         self.file_batch_button.clicked.connect(self.start_file_batch)
         button_row.addWidget(self.file_retry_button)
+        self.file_export = QPushButton("실패 TXT 저장")
+        self.file_export.setEnabled(False)
+        self.file_export.clicked.connect(self._export_failed)
+        button_row.addWidget(self.file_export)
         button_row.addWidget(self.file_clear_completed_button)
         button_row.addWidget(self.file_reset_button)
         button_row.addWidget(self.file_open_folder_button)
@@ -383,9 +429,13 @@ class MainWindow(QMainWindow):
 
         self.file_table = QTableWidget(0, 6)
         self.file_table.verticalHeader().hide()
+        self.file_table.verticalHeader().setDefaultSectionSize(30)
+        self.file_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.file_table.setHorizontalHeaderLabels(("#", "파일", "상태", "진행률", "속도", "용량"))
         self.file_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.file_table.itemSelectionChanged.connect(self._update_file_controls)
+        self.file_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.file_table.customContextMenuRequested.connect(self._file_menu)
         self.file_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.file_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         header = self.file_table.horizontalHeader()
@@ -407,8 +457,13 @@ class MainWindow(QMainWindow):
         )
         controls.addWidget(self.file_stop_button)
         controls.addWidget(self.file_reconnect_button)
+        self.file_again = QPushButton("선택 다시 받기")
+        self.file_again.clicked.connect(self._redownload)
+        controls.addWidget(self.file_again)
         controls.addStretch()
-        controls.addWidget(QLabel("같은 호스트는 1개씩 전송"))
+        self.file_cleanup = QPushButton("임시 파일 관리")
+        self.file_cleanup.clicked.connect(self._cleanup)
+        controls.addWidget(self.file_cleanup)
         log_button = QPushButton("전송 기록")
         controls.addWidget(log_button)
         layout.addLayout(controls)
@@ -424,8 +479,7 @@ class MainWindow(QMainWindow):
         self._update_file_controls()
 
         note = QLabel(
-            "서버가 파일을 직접 반환하는 주소용입니다. 로그인·JavaScript가 필요한 주소나 "
-            "영상 페이지는 기존 영상 다운로드를 사용하세요."
+            "직접 파일 주소 전용 · 같은 호스트는 1개씩 전송 · 행을 우클릭하면 메뉴가 열립니다."
         )
         note.setWordWrap(True)
         note.setObjectName("hint")
@@ -656,6 +710,7 @@ class MainWindow(QMainWindow):
         )
         if selected:
             self.file_save_dir_edit.setText(selected)
+            self._refresh_disk()
 
     @Slot()
     def load_file_url_list(self) -> None:
@@ -666,6 +721,7 @@ class MainWindow(QMainWindow):
             return
         try:
             self.file_urls.setPlainText(Path(path).read_text(encoding="utf-8-sig"))
+            self.file_expand.setChecked(False)
         except OSError as exc:
             self._show_error(f"파일을 읽을 수 없습니다: {exc}")
 
@@ -680,13 +736,161 @@ class MainWindow(QMainWindow):
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
 
+    def _toggle_addresses(self, collapsed: bool) -> None:
+        self.file_expand.setText("주소 펼치기" if collapsed else "주소 접기")
+        self.file_urls.setVisible(not collapsed)
+
+    def _refresh_disk(self) -> None:
+        try:
+            free = disk_free(Path(self.file_save_dir_edit.text().strip() or "savedFiles"))
+            self.file_disk.setText(f"여유 {format_bytes(free)}")
+        except (OSError, ValueError, RuntimeError):
+            self.file_disk.setText("공간 확인 불가")
+
+    def _cleanup(self) -> None:
+        if self.worker is not None:
+            return
+        try:
+            directory = Path(self.file_save_dir_edit.text().strip() or "savedFiles")
+            manage_partials(self, directory.expanduser().resolve())
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._show_error(str(exc))
+        self._refresh_disk()
+
+    def _paste_files(self) -> None:
+        self.file_expand.setChecked(False)
+        incoming, invalid, duplicates = parse_url_text(QApplication.clipboard().text())
+        existing = set(parse_url_text(self.file_urls.toPlainText())[0])
+        new = [url for url in incoming if url not in existing]
+        if new:
+            self.file_urls.appendPlainText("\n".join(new))
+        duplicates += len(incoming) - len(new)
+        self.statusBar().showMessage(
+            f"{len(new)}개 추가 · 중복 {duplicates}개 · 잘못된 주소 {len(invalid)}개"
+        )
+
+    def _export_failed(self) -> None:
+        if not self._file_failed_urls:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "실패한 원본 URL 저장", "failed_files.txt", "텍스트 (*.txt)"
+        )
+        if path:
+            try:
+                Path(path).write_text(
+                    "\n".join(self._file_failed_urls) + "\n", encoding="utf-8-sig"
+                )
+            except OSError as exc:
+                self._show_error(f"저장할 수 없습니다. {exc}")
+
+    def _file_menu(self, position) -> None:
+        row = self.file_table.rowAt(position.y())
+        if row < 0:
+            return
+        self.file_table.selectRow(row)
+        index = self._selected_file()
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background:white; color:#172033; } QMenu::item:selected {background:#dbe7ff;}"
+        )
+        copy = menu.addAction("원본 URL 복사")
+        folder = menu.addAction("저장 위치 열기")
+        folder.setEnabled(index in self._outputs)
+        again = menu.addAction("선택 다시 받기")
+        again.setEnabled(self.file_again.isEnabled())
+        action = menu.exec(self.file_table.viewport().mapToGlobal(position))
+        if action == copy:
+            QApplication.clipboard().setText(self._file_urls_by_index[index])
+        elif action == folder:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._outputs[index].parent)))
+        elif action == again:
+            self._redownload()
+        menu.deleteLater()
+
+    def _draft_changed(self) -> None:
+        present = {line.strip() for line in self.file_urls.toPlainText().splitlines()}
+        self._completed_urls.intersection_update(present)
+        self._forced_urls.intersection_update(present)
+        self._schedule_session()
+
+    def _schedule_session(self) -> None:
+        if self._session_path:
+            self._session_timer.start()
+
+    def _save_session(self) -> None:
+        self._session_timer.stop()
+        if self._session_path is None:
+            return
+        lines = [
+            line
+            for line in self.file_urls.toPlainText().splitlines()
+            if line.strip() not in self._completed_urls
+        ]
+        lines.extend(sorted(self._forced_urls.difference(line.strip() for line in lines)))
+        if not any(line.strip() and not line.strip().startswith("#") for line in lines):
+            lines.clear()
+        session = FileSession(
+            "\n".join(lines),
+            self.file_save_dir_edit.text(),
+            self.file_concurrency.value(),
+            self.file_resume_checkbox.isChecked(),
+            sorted(self._forced_urls),
+        )
+        try:
+            session.save(self._session_path)
+        except OSError as exc:
+            self.statusBar().showMessage(f"작업 복원 정보를 저장하지 못했습니다. {exc}")
+
+    def _restore_session(self) -> None:
+        if self._session_path is None or not self._session_path.is_file():
+            return
+        try:
+            session = FileSession.load(self._session_path)
+            self.file_urls.setPlainText(session.text)
+            self.file_save_dir_edit.setText(session.directory)
+            self.file_concurrency.setValue(session.concurrency)
+            self.file_resume_checkbox.setChecked(session.resume)
+            self._forced_urls = set(session.forced)
+        except (ValueError, TypeError, OSError):
+            self.statusBar().showMessage("이 계정에서 이전 작업을 복원할 수 없습니다.")
+            try:
+                self._session_path.rename(self._session_path.with_suffix(f".{time.time_ns()}.bak"))
+            except OSError:
+                self._session_path = None
+            return
+        self.tabs.setCurrentIndex(2)
+        self.statusBar().showMessage(
+            "이전 작업을 복원했습니다. 목록 확인 후 다운로드를 시작하세요."
+        )
+
+    def _redownload(self) -> None:
+        index = self._selected_file()
+        if index in self._file_urls_by_index and self.worker is None:
+            self._start_subset((self._file_urls_by_index[index],))
+
+    def _start_subset(self, urls: tuple[str, ...]) -> None:
+        if self.worker is not None:
+            return
+        indices = {url: index for index, url in self._file_urls_by_index.items()}
+        self._run_indices = {i: indices[url] for i, url in enumerate(urls, 1)}
+        self._clear_file_metrics()
+        self._forced_urls.update(urls)
+        self._completed_urls.difference_update(urls)
+        self._file_failed_urls = [url for url in self._file_failed_urls if url not in urls]
+        for index in self._run_indices.values():
+            self._outputs.pop(index, None)
+            for column, text in enumerate(("대기", "0%", "", "-"), 2):
+                self._set_file_table_text(index, column, text)
+            for column in (1, 2):
+                self.file_table.item(self._file_rows[index], column).setToolTip("")
+        self._launch_files(urls)
+
     @Slot()
     def retry_failed_files(self) -> None:
         if not self._file_failed_urls:
             self._show_error("다시 시도할 실패 항목이 없습니다.")
             return
-        self.file_urls.setPlainText("\n".join(self._file_failed_urls))
-        self.start_file_batch()
+        self._start_subset(tuple(self._file_failed_urls))
 
     def clear_download_history(self, files: bool) -> None:
         if self.worker is not None:
@@ -738,6 +942,15 @@ class MainWindow(QMainWindow):
             self.file_table.removeRow(row)
             removed += 1
         self._rebuild_file_row_map()
+        if removed:
+            self.file_urls.setPlainText(
+                "\n".join(
+                    line
+                    for line in self.file_urls.toPlainText().splitlines()
+                    if line.strip() not in self._completed_urls
+                )
+            )
+            self._save_session()
         self.file_clear_completed_button.setEnabled(self._has_completed_file_items())
         message = (
             f"완료 항목 {removed}개를 화면에서 지웠습니다."
@@ -750,7 +963,14 @@ class MainWindow(QMainWindow):
     def reset_file_batch_state(self) -> None:
         if self.worker is not None and self.worker.isRunning():
             return
+        self.file_expand.setChecked(False)
         self.file_urls.clear()
+        self._forced_urls.clear()
+        self._completed_urls.clear()
+        self._outputs.clear()
+        self._run_indices.clear()
+        self.file_power.setCurrentIndex(0)
+        self._save_session()
         self.file_table.setRowCount(0)
         self._file_rows.clear()
         self._file_urls_by_index.clear()
@@ -770,6 +990,7 @@ class MainWindow(QMainWindow):
         self.batch_progress_label.setVisible(False)
         self.batch_progress_bar.setVisible(False)
         self.file_retry_button.setEnabled(False)
+        self.file_export.setEnabled(False)
         self.file_clear_completed_button.setEnabled(False)
         self.statusBar().showMessage(
             "파일 일괄 작업을 초기화했습니다. 받은 파일과 완료 이력은 유지됩니다."
@@ -893,14 +1114,23 @@ class MainWindow(QMainWindow):
 
         self._prepare_file_table(urls)
         self._file_failed_urls = []
+        self._completed_urls.clear()
+        self._forced_urls.intersection_update(urls)
+        self._launch_files(urls, duplicates)
+
+    def _launch_files(self, urls: tuple[str, ...], duplicates: int = 0) -> None:
         self.file_retry_button.setEnabled(False)
+        self._save_session()
+        self._refresh_disk()
         settings = self.current_settings()
         worker = FileBatchThread(settings, urls)
+        worker.force_urls = frozenset(self._forced_urls)
         worker.item_started.connect(self._file_item_started)
         worker.progress_changed.connect(self._file_progress_changed)
         worker.item_finished.connect(self._file_item_finished)
         worker.summary_ready.connect(self._file_batch_finished)
         self._reset_batch_progress(len(urls))
+        self.batch_progress_bar.hide()
         message = f"일반 파일 {len(urls)}개 다운로드를 시작합니다."
         if duplicates:
             message += f" 중복 {duplicates}개 제외"
@@ -1055,13 +1285,19 @@ class MainWindow(QMainWindow):
 
     def _update_file_controls(self) -> None:
         enabled = self._selected_file() in self._file_active
+        self.file_again.setEnabled(
+            self.worker is None and self._selected_file() in self._file_urls_by_index
+        )
         self.file_stop_button.setEnabled(enabled)
         self.file_reconnect_button.setEnabled(enabled)
 
     def _control_file(self, reconnect: bool) -> None:
         index = self._selected_file()
+        if index not in self._file_active:
+            return
+        worker_index = next((i for i, row in self._run_indices.items() if row == index), index)
         if isinstance(self.worker, FileBatchThread) and self.worker.control_item(
-            index, reconnect=reconnect
+            worker_index, reconnect=reconnect
         ):
             status = "재연결 요청" if reconnect else "중지 요청"
             self._set_file_table_text(index, 2, status)
@@ -1073,6 +1309,7 @@ class MainWindow(QMainWindow):
         self.file_log.appendPlainText(f"{time.strftime('%H:%M:%S')}  #{index}  {message}")
 
     def _check_file_stalls(self) -> None:
+        self._refresh_disk()
         for index, last in self._file_activity.items():
             idle = int(time.monotonic() - last)
             if idle >= 5:
@@ -1084,6 +1321,8 @@ class MainWindow(QMainWindow):
         self._update_file_overall_progress()
 
     def _prepare_file_table(self, urls: tuple[str, ...]) -> None:
+        self._run_indices.clear()
+        self._outputs.clear()
         self._clear_file_metrics()
         self.file_table.clearSelection()
         self.file_table.setRowCount(len(urls))
@@ -1110,6 +1349,7 @@ class MainWindow(QMainWindow):
 
     @Slot(int, int, str)
     def _file_item_started(self, index: int, total: int, _url: str) -> None:
+        index = self._run_indices.get(index, index)
         self._file_active.add(index)
         self._file_timer.start()
         self._update_file_controls()
@@ -1119,6 +1359,7 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _file_progress_changed(self, progress: dict[str, object]) -> None:
         index = int(progress.get("index") or 0)
+        index = self._run_indices.get(index, index)
         if index not in self._file_rows:
             return
         phase = str(progress.get("phase") or "downloading")
@@ -1189,6 +1430,14 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _file_item_finished(self, event: BatchItemEvent) -> None:
+        if self._run_indices:
+            event = replace(event, index=self._run_indices[event.index])
+        if event.status in {BatchItemStatus.SUCCEEDED, BatchItemStatus.SKIPPED}:
+            self._completed_urls.add(event.url)
+            self._forced_urls.discard(event.url)
+            if event.result and event.result.output_path:
+                self._outputs[event.index] = event.result.output_path
+            self._schedule_session()
         self._batch_processed += 1
         self._file_active.discard(event.index)
         self._file_speeds.pop(event.index, None)
@@ -1239,6 +1488,7 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _file_batch_finished(self, summary: BatchSummary) -> None:
+        self.file_expand.setChecked(True)
         self._file_timer.stop()
         self._file_active.clear()
         self._file_speeds.clear()
@@ -1262,6 +1512,8 @@ class MainWindow(QMainWindow):
             warning = redact_sensitive(summary.warnings[0])
             message += f" · 경고: {warning}"
         for index, row in self._file_rows.items():
+            if self._run_indices and index not in self._run_indices.values():
+                continue
             item = self.file_table.item(row, 2)
             if item is None or item.text() not in {"대기", "호스트 대기", "연결 중"}:
                 continue
@@ -1272,10 +1524,23 @@ class MainWindow(QMainWindow):
                 url = self._file_urls_by_index.get(index)
                 if url and url not in self._file_failed_urls:
                     self._file_failed_urls.append(url)
-        self.progress_label.setText(message)
+        if summary.cancelled:
+            detail = f"작업 중지 · 미처리 {summary.unprocessed}개"
+        elif summary.failed or summary.cancelled_items:
+            detail = "처리 종료 · 실패하거나 중지한 항목을 확인하세요."
+        elif summary.skipped == summary.total:
+            detail = "기존 파일을 확인해 모두 건너뛰었습니다."
+        else:
+            detail = f"다운로드 완료 · {format_bytes(sum(self._file_received.values()))}"
+        self.progress_label.setText(detail)
         self.statusBar().showMessage(message)
         self._update_file_overall_progress()
         self.file_clear_completed_button.setEnabled(self._has_completed_file_items())
+        self._save_session()
+        self._refresh_disk()
+        if not self._run_indices and can_power_off(summary):
+            self._power_pending = self.file_power.currentData()
+        self.file_power.setCurrentIndex(0)
 
     def _set_file_table_text(self, index: int, column: int, value: str) -> None:
         row = self._file_rows.get(index)
@@ -1406,11 +1671,20 @@ class MainWindow(QMainWindow):
         self.file_clear_completed_button.setEnabled(self._has_completed_file_items())
         if worker is not None:
             worker.deleteLater()
+        action, self._power_pending = self._power_pending, ""
+        if action and isinstance(worker, FileBatchThread) and not worker.cancellation_requested:
+            power_countdown(self, action)
 
     def _set_busy(self, busy: bool) -> None:
         transferring = busy and isinstance(self.worker, FileBatchThread)
+        self.file_power.setEnabled(not busy)
+        self.file_export.setEnabled(not busy and bool(self._file_failed_urls))
+        self.file_cleanup.setEnabled(not busy)
+        self.file_browse_button.setEnabled(not transferring)
+        self.file_save_dir_edit.setEnabled(not transferring)
+        self._update_file_controls()
         self.file_input_heading.setVisible(not transferring)
-        self.file_urls.setVisible(not transferring)
+        self.file_urls.setVisible(not transferring and not self.file_expand.isChecked())
         self.cancel_button.setText("전체 중지" if transferring else "취소")
         self.video_history_clear_button.setEnabled(not busy)
         self.file_history_clear_button.setEnabled(not busy)
@@ -1477,6 +1751,8 @@ class MainWindow(QMainWindow):
                     "작업 종료를 기다리고 있습니다. 잠시 후 다시 시도하세요."
                 )
                 return
+        self._power_pending = ""
+        self._save_session()
         event.accept()
 
 
@@ -1503,7 +1779,10 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         QMessageBox.critical(None, "설정 오류", str(exc))
         return 2
-    window = MainWindow(settings)
+    session = settings.file_download.history_file.expanduser().resolve()
+    window = MainWindow(
+        settings, session_path=session.parent / ".runtime" / (session.name + ".session")
+    )
     window.show()
     return application.exec()
 

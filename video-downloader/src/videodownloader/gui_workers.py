@@ -210,6 +210,7 @@ class FileBatchThread(OperationThread):
         super().__init__(settings)
         self.urls = urls
         self._file_service: FileBatchService | None = None
+        self.force_urls: frozenset[str] = frozenset()
 
     def control_item(self, index: int, *, reconnect: bool) -> bool:
         service = self._file_service
@@ -236,6 +237,7 @@ class FileBatchThread(OperationThread):
             summary = service.run(
                 self.urls,
                 resume=self.settings.file_download.resume_partial,
+                force_urls=self.force_urls,
                 on_item_start=self.item_started.emit,
                 on_item_finished=self.item_finished.emit,
                 on_progress=self.progress_changed.emit,

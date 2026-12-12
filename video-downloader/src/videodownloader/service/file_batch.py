@@ -59,6 +59,7 @@ class FileBatchService:
         urls: Sequence[str],
         *,
         resume: bool = True,
+        force_urls: frozenset[str] = frozenset(),
         on_item_start: ItemStartCallback | None = None,
         on_item_finished: ItemFinishedCallback | None = None,
         on_progress: FileProgressCallback | None = None,
@@ -86,7 +87,7 @@ class FileBatchService:
         queue: dict[str, deque[tuple[int, str]]] = {}
 
         for index, url in enumerate(urls, start=1):
-            if url_fingerprint(url) in completed:
+            if url not in force_urls and url_fingerprint(url) in completed:
                 summary.skipped += 1
                 self._notify(
                     on_item_finished,

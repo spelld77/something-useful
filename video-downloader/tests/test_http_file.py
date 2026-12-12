@@ -536,9 +536,13 @@ class HttpFileEngineTests(unittest.TestCase):
 
         self.assertEqual(resumed.skipped, 2)
         self.assertTrue(all(event.result.output_path.is_file() for event in resumed_events))
+        repeated = FileBatchService(settings, FileHistoryStore(settings.history_file)).run(
+            urls, force_urls=frozenset({urls[1]})
+        )
+        self.assertEqual((repeated.skipped, repeated.succeeded), (1, 1))
         FileHistoryStore(settings.history_file).clear()
         self.assertFalse(settings.history_file.exists())
-        self.assertEqual(len(list(self.directory.glob("*.pdf"))), 2)
+        self.assertEqual(len(list(self.directory.glob("*.pdf"))), 3)
         self.assertEqual(
             [event.status for event in resumed_events],
             [BatchItemStatus.SKIPPED, BatchItemStatus.SKIPPED],
