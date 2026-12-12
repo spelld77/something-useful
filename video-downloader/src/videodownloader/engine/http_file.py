@@ -100,6 +100,10 @@ class FilenameRegistry:
         self._lock = threading.Lock()
         self._reserved: set[str] = set()
 
+    def release(self, path: Path) -> None:
+        with self._lock:
+            self._reserved.discard(path.name.casefold())
+
     def reserve(self, filename: str) -> Path:
         cleaned = safe_filename(filename)
         stem = Path(cleaned).stem
@@ -261,6 +265,7 @@ class HttpFileEngine:
                         message="요청하지 않은 부분 응답을 받아 중단했습니다.",
                     )
                 if append and not self._valid_partial_response(response, resume_size, metadata):
+                    self._emit_progress(on_progress, phase="restart", reason="이어받기 범위 불일치")
                     part_path.unlink(missing_ok=True)
                     metadata_path.unlink(missing_ok=True)
                     metadata = {}
@@ -303,6 +308,14 @@ class HttpFileEngine:
                         # A restart must never pair old bytes with the new validator.
                         part_path.unlink(missing_ok=True)
                     self._write_metadata(metadata_path, metadata)
+                    self._emit_progress(
+                        on_progress,
+                        phase="transfer",
+                        filename=output_path.name,
+                        downloaded_bytes=initial_size,
+                        total_bytes=total_bytes,
+                        percent=self._percent(initial_size, total_bytes),
+                    )
                     result = self._stream_response(
                         response,
                         part_path,
@@ -337,7 +350,7 @@ class HttpFileEngine:
                 if result.error_kind == ErrorKind.DISK_FULL:
                     return result
                 if attempt < attempts:
-                    self._retry_wait(attempt, None, on_progress, attempts)
+                    self._retry_wait(attempt, None, on_progress, attempts, result.message)
             except HTTPError as exc:
                 with self._response_lock:
                     self._response = None
@@ -363,6 +376,9 @@ class HttpFileEngine:
                             output_path=output_path,
                             message="완료된 부분 파일을 확인했습니다.",
                         )
+                    self._emit_progress(
+                        on_progress, phase="restart", reason="이어받기 검증 실패 (HTTP 416)"
+                    )
                     part_path.unlink(missing_ok=True)
                     metadata_path.unlink(missing_ok=True)
                     with suppress(OSError):
@@ -379,6 +395,7 @@ class HttpFileEngine:
                     exc.headers.get("Retry-After"),
                     on_progress,
                     attempts,
+                    f"HTTP {exc.code}",
                 )
             except (URLError, HTTPException, TimeoutError, OSError) as exc:
                 if self._cancel_requested.is_set():
@@ -393,8 +410,10 @@ class HttpFileEngine:
                 )
                 if attempt >= attempts or kind == ErrorKind.DISK_FULL:
                     return last_result
-                self._retry_wait(attempt, None, on_progress, attempts)
+                self._retry_wait(attempt, None, on_progress, attempts, last_result.message)
             finally:
+                if output_path is not None and self._cancel_requested.is_set():
+                    self.registry.release(output_path)
                 with self._response_lock:
                     response = self._response
                     self._response = None
@@ -680,6 +699,7 @@ class HttpFileEngine:
         retry_after: str | None,
         on_progress: ProgressCallback | None,
         max_attempts: int,
+        reason: str,
     ) -> None:
         delay = min(30.0, 2 ** (attempt - 1) + random.uniform(0, 0.5))
         if retry_after and retry_after.strip().isdigit():
@@ -687,6 +707,7 @@ class HttpFileEngine:
         self._emit_progress(
             on_progress,
             phase="retrying",
+            reason=reason,
             attempt=attempt + 1,
             max_attempts=max_attempts,
             retry_in_seconds=round(delay, 1),

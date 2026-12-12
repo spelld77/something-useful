@@ -574,6 +574,66 @@ class HttpFileEngineTests(unittest.TestCase):
             [1, 2],
         )
 
+    def test_hosts_share_slots_and_item_stop_keeps_queue_running(self) -> None:
+        settings = FileDownloadConfig(save_dir=self.directory, concurrency=2)
+        service = FileBatchService(settings, FileHistoryStore(self.directory / "history"))
+        started = []
+        stop = threading.Event()
+
+        def download(engine, job, **kwargs):
+            if job.url.endswith("/first"):
+                stop.wait(3)
+                return DownloadResult(False, error_kind=ErrorKind.CANCELLED)
+            return DownloadResult(True)
+
+        def on_start(index, total, url):
+            started.append(index)
+            if index == 3:
+                self.assertTrue(service.control_item(1, reconnect=False))
+                stop.set()
+
+        with patch.object(HttpFileEngine, "download", download):
+            summary = service.run(
+                ("https://a.test/first", "https://A.test./second", "https://b.test/third"),
+                on_item_start=on_start,
+            )
+        self.assertEqual(started, [1, 3, 2])
+        self.assertFalse(summary.cancelled)
+        self.assertEqual((summary.succeeded, summary.cancelled_items), (2, 1))
+
+    def test_reconnect_resumes_one_file_without_duplicate_history(self) -> None:
+        url = f"{self.base_url}/range"
+        history = self.directory / "history"
+        service = FileBatchService(self.settings, FileHistoryStore(history))
+        phases = []
+
+        def progress(event):
+            phases.append(event["phase"])
+            if event["phase"] == "downloading" and "reconnecting" not in phases:
+                self.assertTrue(service.control_item(1, reconnect=True))
+
+        with (
+            patch("videodownloader.engine.http_file.CHUNK_SIZE", 1024),
+            patch("videodownloader.engine.http_file.PROGRESS_EMIT_INTERVAL_SECONDS", 0),
+        ):
+            summary = service.run((url,), on_progress=progress)
+        self.assertEqual(phases.count("reconnecting"), 1)
+        self.assertEqual(summary.succeeded, 1)
+        self.assertEqual(summary.cancelled_items, 0)
+        self.assertEqual((self.directory / "report-한글.pdf").read_bytes(), PAYLOAD)
+        self.assertEqual(len(history.read_bytes().splitlines()), 1)
+
+    def test_history_checks_only_requested_files(self) -> None:
+        path = self.directory / "history"
+        path.write_bytes(
+            b"\xff\n"
+            + json.dumps({"url_hash": "other", "output_path": "unrelated.bin", "size": 1}).encode()
+        )
+        store = FileHistoryStore(path)
+        with patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as stat:
+            self.assertEqual(store.completed_paths({"wanted"}), {})
+        self.assertEqual([call.args[0] for call in stat.call_args_list], [path])
+
     def test_file_batch_cancel_leaves_queued_items_unprocessed(self) -> None:
         started = threading.Event()
 

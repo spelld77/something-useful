@@ -211,6 +211,10 @@ class FileBatchThread(OperationThread):
         self.urls = urls
         self._file_service: FileBatchService | None = None
 
+    def control_item(self, index: int, *, reconnect: bool) -> bool:
+        service = self._file_service
+        return service is not None and service.control_item(index, reconnect=reconnect)
+
     def cancel(self) -> None:
         self._cancel_requested.set()
         self.status_changed.emit("파일 다운로드 취소 요청을 처리하고 있습니다...")

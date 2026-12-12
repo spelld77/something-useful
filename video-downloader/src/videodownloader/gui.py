@@ -3,17 +3,19 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QUrl, Slot
+from PySide6.QtCore import QTimer, QUrl, Slot
 from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QGridLayout,
     QGroupBox,
@@ -171,6 +173,15 @@ class MainWindow(QMainWindow):
         self._file_rows: dict[int, int] = {}
         self._file_urls_by_index: dict[int, str] = {}
         self._file_progress_values: dict[int, float] = {}
+        self._file_sizes: dict[int, int] = {}
+        self._file_received: dict[int, int] = {}
+        self._file_speeds: dict[int, float] = {}
+        self._file_activity: dict[int, float] = {}
+        self._file_active: set[int] = set()
+        self._file_slow: set[int] = set()
+        self._file_timer = QTimer(self)
+        self._file_timer.setInterval(1000)
+        self._file_timer.timeout.connect(self._check_file_stalls)
         self._file_failed_urls: list[str] = []
         self.setWindowTitle(f"VideoDownloader v5 · {__version__}")
         self.resize(920, 760)
@@ -311,7 +322,10 @@ class MainWindow(QMainWindow):
         self.file_history_clear_button = QPushButton("다운로드 이력 지우기")
         self.file_history_clear_button.clicked.connect(lambda: self.clear_download_history(True))
         heading.addWidget(self.file_history_clear_button)
-        layout.addLayout(heading)
+        self.file_input_heading = QWidget()
+        heading.setContentsMargins(0, 0, 0, 0)
+        self.file_input_heading.setLayout(heading)
+        layout.addWidget(self.file_input_heading)
 
         self.file_urls = QPlainTextEdit()
         self.file_urls.setPlaceholderText(
@@ -332,7 +346,9 @@ class MainWindow(QMainWindow):
         self.file_concurrency = QSpinBox()
         self.file_concurrency.setRange(1, 4)
         self.file_concurrency.setValue(self.base_settings.file_download.concurrency)
-        self.file_concurrency.setToolTip("서버 차단을 줄이려면 1개부터 사용하세요.")
+        self.file_concurrency.setToolTip(
+            "같은 호스트는 1개씩, 서로 다른 호스트는 설정한 수까지 동시에 받습니다."
+        )
         self.file_resume_checkbox = QCheckBox("완료 파일 건너뛰기 · 부분 파일 이어받기")
         self.file_resume_checkbox.setChecked(self.base_settings.file_download.resume_partial)
         options.addWidget(QLabel("동시 다운로드"), 1, 0)
@@ -365,8 +381,11 @@ class MainWindow(QMainWindow):
         button_row.addWidget(self.file_batch_button)
         layout.addLayout(button_row)
 
-        self.file_table = QTableWidget(0, 5)
-        self.file_table.setHorizontalHeaderLabels(("#", "파일", "상태", "진행률", "속도"))
+        self.file_table = QTableWidget(0, 6)
+        self.file_table.verticalHeader().hide()
+        self.file_table.setHorizontalHeaderLabels(("#", "파일", "상태", "진행률", "속도", "용량"))
+        self.file_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.file_table.itemSelectionChanged.connect(self._update_file_controls)
         self.file_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.file_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         header = self.file_table.horizontalHeader()
@@ -375,7 +394,34 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(self.file_table, 2)
+
+        controls = QHBoxLayout()
+        self.file_stop_button = QPushButton("선택 중지")
+        self.file_reconnect_button = QPushButton("선택 재연결")
+        self.file_stop_button.clicked.connect(lambda: self._control_file(False))
+        self.file_reconnect_button.clicked.connect(lambda: self._control_file(True))
+        self.file_reconnect_button.setToolTip(
+            "이어받기가 꺼져 있거나 서버가 지원하지 않으면 처음부터 받습니다."
+        )
+        controls.addWidget(self.file_stop_button)
+        controls.addWidget(self.file_reconnect_button)
+        controls.addStretch()
+        controls.addWidget(QLabel("같은 호스트는 1개씩 전송"))
+        log_button = QPushButton("전송 기록")
+        controls.addWidget(log_button)
+        layout.addLayout(controls)
+        self.file_log_dialog = QDialog(self)
+        self.file_log_dialog.setWindowTitle("파일 일괄 다운로드 · 전송 기록")
+        self.file_log_dialog.resize(600, 360)
+        self.file_log = QPlainTextEdit()
+        self.file_log.setReadOnly(True)
+        self.file_log.setMaximumBlockCount(500)
+        QVBoxLayout(self.file_log_dialog).addWidget(self.file_log)
+        log_button.clicked.connect(self.file_log_dialog.show)
+        log_button.clicked.connect(self.file_log_dialog.raise_)
+        self._update_file_controls()
 
         note = QLabel(
             "서버가 파일을 직접 반환하는 주소용입니다. 로그인·JavaScript가 필요한 주소나 "
@@ -708,7 +754,7 @@ class MainWindow(QMainWindow):
         self.file_table.setRowCount(0)
         self._file_rows.clear()
         self._file_urls_by_index.clear()
-        self._file_progress_values.clear()
+        self._clear_file_metrics()
         self._file_failed_urls.clear()
         self._batch_index = 0
         self._batch_total = 0
@@ -987,12 +1033,65 @@ class MainWindow(QMainWindow):
         self.progress_label.setText(message)
         self._update_batch_overall_progress(force_complete=not summary.cancelled)
 
+    def _clear_file_metrics(self) -> None:
+        self._file_timer.stop()
+        self._file_progress_values.clear()
+        self._file_sizes.clear()
+        self._file_received.clear()
+        self._file_speeds.clear()
+        self._file_activity.clear()
+        self._file_active.clear()
+        self._file_slow.clear()
+        self.file_log.clear()
+        self._update_file_controls()
+
+    def _selected_file(self) -> int:
+        rows = self.file_table.selectionModel().selectedRows()
+        if rows:
+            item = self.file_table.item(rows[0].row(), 0)
+            if item:
+                return int(item.text())
+        return 0
+
+    def _update_file_controls(self) -> None:
+        enabled = self._selected_file() in self._file_active
+        self.file_stop_button.setEnabled(enabled)
+        self.file_reconnect_button.setEnabled(enabled)
+
+    def _control_file(self, reconnect: bool) -> None:
+        index = self._selected_file()
+        if isinstance(self.worker, FileBatchThread) and self.worker.control_item(
+            index, reconnect=reconnect
+        ):
+            status = "재연결 요청" if reconnect else "중지 요청"
+            self._set_file_table_text(index, 2, status)
+            self._log_transfer(index, status)
+            self.file_stop_button.setEnabled(False)
+            self.file_reconnect_button.setEnabled(False)
+
+    def _log_transfer(self, index: int, message: str) -> None:
+        self.file_log.appendPlainText(f"{time.strftime('%H:%M:%S')}  #{index}  {message}")
+
+    def _check_file_stalls(self) -> None:
+        for index, last in self._file_activity.items():
+            idle = int(time.monotonic() - last)
+            if idle >= 5:
+                if index in self._file_speeds:
+                    self._log_transfer(index, f"{idle}초 동안 데이터 수신 없음")
+                    self._file_speeds.pop(index)
+                self._set_file_table_text(index, 2, f"응답 대기 {idle}초")
+                self._set_file_table_text(index, 4, "-")
+        self._update_file_overall_progress()
+
     def _prepare_file_table(self, urls: tuple[str, ...]) -> None:
+        self._clear_file_metrics()
+        self.file_table.clearSelection()
         self.file_table.setRowCount(len(urls))
         self._file_rows = {}
         self._file_urls_by_index = {}
-        self._file_progress_values = {}
+        seen_hosts = set()
         for row, url in enumerate(urls):
+            host = (urlsplit(url).hostname or "").rstrip(".")
             index = row + 1
             self._file_rows[index] = row
             self._file_urls_by_index[index] = url
@@ -1000,15 +1099,20 @@ class MainWindow(QMainWindow):
             values = (
                 str(index),
                 format_url_for_display(url),
-                "대기",
+                "호스트 대기" if host in seen_hosts else "대기",
                 "0%",
                 "",
+                "-",
             )
+            seen_hosts.add(host)
             for column, value in enumerate(values):
                 self.file_table.setItem(row, column, QTableWidgetItem(value))
 
     @Slot(int, int, str)
     def _file_item_started(self, index: int, total: int, _url: str) -> None:
+        self._file_active.add(index)
+        self._file_timer.start()
+        self._update_file_controls()
         self._set_file_table_text(index, 2, "연결 중")
         self.progress_label.setText(f"파일 일괄 다운로드 · 처리 {self._batch_processed}/{total}")
 
@@ -1018,10 +1122,24 @@ class MainWindow(QMainWindow):
         if index not in self._file_rows:
             return
         phase = str(progress.get("phase") or "downloading")
+        if phase in {"connecting", "retrying", "waiting", "reconnecting", "restart"}:
+            self._file_activity.pop(index, None)
+            self._file_speeds.pop(index, None)
+            self._set_file_table_text(index, 4, "-")
+        else:
+            self._file_activity[index] = time.monotonic()
+            self._file_speeds[index] = float(progress.get("speed_bytes") or 0)
+        if phase != "slow" and index in self._file_slow:
+            self._file_slow.remove(index)
+            if phase == "downloading":
+                self._log_transfer(index, "저속 상태 해제")
         attempt = int(progress.get("attempt") or 1)
         max_attempts = int(progress.get("max_attempts") or 1)
         if phase == "connecting":
             status = f"연결 중 ({attempt}/{max_attempts})"
+            self._update_file_controls()
+        elif phase in {"reconnecting", "restart"}:
+            status = "재연결 중" if phase == "reconnecting" else "처음부터 다시 받기"
         elif phase == "waiting":
             idle_seconds = int(progress.get("idle_seconds") or 0)
             status = f"응답 대기 {idle_seconds}초"
@@ -1033,12 +1151,31 @@ class MainWindow(QMainWindow):
             status = f"재시도 대기 ({attempt}/{max_attempts}){suffix}"
         else:
             status = "받는 중"
+        if phase == "slow" and index not in self._file_slow:
+            self._file_slow.add(index)
+            self._log_transfer(index, f"30초 이상 저속 · {progress.get('speed', '-')}")
+        if phase in {"waiting", "retrying", "restart", "reconnecting"}:
+            self._log_transfer(index, f"{status} {progress.get('reason', '')}".strip())
         filename = str(progress.get("filename") or "")
         if filename:
             self._set_file_table_text(index, 1, filename)
         self._set_file_table_text(index, 2, status)
         percent_value = progress.get("percent")
         downloaded = progress.get("downloaded_bytes")
+        size = progress.get("total_bytes")
+        if isinstance(size, int):
+            self._file_sizes[index] = size
+            self._set_file_table_text(index, 5, format_bytes(size))
+        elif phase == "transfer":
+            self._file_sizes.pop(index, None)
+            self._file_progress_values[index] = 0
+            self._set_file_table_text(index, 5, "-")
+        if isinstance(downloaded, int):
+            self._file_received[index] = downloaded
+            if phase == "transfer":
+                self._log_transfer(
+                    index, f"{format_bytes(downloaded)}부터 이어받기" if downloaded else "전송 시작"
+                )
         if isinstance(percent_value, (int, float)):
             percent = max(0.0, min(100.0, float(percent_value)))
             progress_text = f"{percent:.0f}%"
@@ -1053,9 +1190,17 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _file_item_finished(self, event: BatchItemEvent) -> None:
         self._batch_processed += 1
-        self._file_progress_values[event.index] = 100.0
+        self._file_active.discard(event.index)
+        self._file_speeds.pop(event.index, None)
+        self._file_activity.pop(event.index, None)
+        self._set_file_table_text(event.index, 4, "-")
+        self._update_file_controls()
         result = event.result
         if event.status == BatchItemStatus.SUCCEEDED:
+            self._file_progress_values[event.index] = 100.0
+            size = self._file_sizes.get(event.index, self._file_received.get(event.index, 0))
+            self._file_received[event.index] = self._file_sizes[event.index] = size
+            self._set_file_table_text(event.index, 5, format_bytes(size))
             self._batch_succeeded += 1
             self._set_file_table_text(event.index, 2, "완료")
             self._set_file_table_text(event.index, 3, "100%")
@@ -1065,6 +1210,8 @@ class MainWindow(QMainWindow):
                 if item is not None:
                     item.setToolTip(str(result.output_path))
         elif event.status == BatchItemStatus.SKIPPED:
+            self._file_progress_values[event.index] = 100.0
+            self._file_sizes[event.index] = 0
             self._batch_skipped += 1
             self._set_file_table_text(event.index, 2, "완료 이력으로 건너뜀")
             self._set_file_table_text(event.index, 3, "100%")
@@ -1075,12 +1222,15 @@ class MainWindow(QMainWindow):
                     if item is not None:
                         item.setToolTip(f"기존 파일이 있어 건너뜀: {result.output_path}")
         elif event.status == BatchItemStatus.CANCELLED:
+            self._log_transfer(event.index, "중지됨")
             self._batch_cancelled += 1
             self._set_file_table_text(event.index, 2, "취소")
         else:
             self._batch_failed += 1
             self._file_failed_urls.append(event.url)
             self._set_file_table_text(event.index, 2, "실패")
+            reason = redact_sensitive(result.message, source_url=event.url) if result else ""
+            self._log_transfer(event.index, f"전송 실패 · {reason or '원인 미확인'}")
             if result is not None:
                 item = self.file_table.item(self._file_rows[event.index], 2)
                 if item is not None:
@@ -1089,6 +1239,10 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _file_batch_finished(self, summary: BatchSummary) -> None:
+        self._file_timer.stop()
+        self._file_active.clear()
+        self._file_speeds.clear()
+        self._update_file_controls()
         self._batch_processed = summary.processed
         self._batch_succeeded = summary.succeeded
         self._batch_failed = summary.failed
@@ -1098,6 +1252,8 @@ class MainWindow(QMainWindow):
             f"파일 처리 {summary.processed}/{summary.total} · 성공 {summary.succeeded} · "
             f"실패 {summary.failed} · 건너뜀 {summary.skipped}"
         )
+        if summary.cancelled_items:
+            message += f" · 취소 {summary.cancelled_items}"
         if summary.cancelled:
             message += f" · 사용자 취소 · 미처리 {summary.unprocessed}"
         else:
@@ -1107,7 +1263,7 @@ class MainWindow(QMainWindow):
             message += f" · 경고: {warning}"
         for index, row in self._file_rows.items():
             item = self.file_table.item(row, 2)
-            if item is None or item.text() not in {"대기", "연결 중"}:
+            if item is None or item.text() not in {"대기", "호스트 대기", "연결 중"}:
                 continue
             if summary.cancelled:
                 item.setText("미처리")
@@ -1118,7 +1274,7 @@ class MainWindow(QMainWindow):
                     self._file_failed_urls.append(url)
         self.progress_label.setText(message)
         self.statusBar().showMessage(message)
-        self._update_file_overall_progress(force_complete=not summary.cancelled)
+        self._update_file_overall_progress()
         self.file_clear_completed_button.setEnabled(self._has_completed_file_items())
 
     def _set_file_table_text(self, index: int, column: int, value: str) -> None:
@@ -1131,12 +1287,17 @@ class MainWindow(QMainWindow):
             self.file_table.setItem(row, column, item)
         item.setText(value)
 
-    def _update_file_overall_progress(self, *, force_complete: bool = False) -> None:
+    def _update_file_overall_progress(self) -> None:
         total = self._batch_total
-        if force_complete:
+        size = sum(self._file_sizes.values())
+        received = sum(self._file_received.values())
+        known = len(self._file_sizes) == total and size > 0
+        if total and self._batch_succeeded + self._batch_skipped == total:
             percent = 100
+        elif known:
+            percent = min(99, int(received * 100 / size))
         elif total:
-            percent = int(sum(self._file_progress_values.values()) / total)
+            percent = min(99, int(sum(self._file_progress_values.values()) / total))
         else:
             percent = 0
         self.progress_bar.setValue(percent)
@@ -1147,6 +1308,23 @@ class MainWindow(QMainWindow):
         )
         if self._batch_cancelled:
             label += f" · 취소 {self._batch_cancelled}"
+        label += " · 용량 기준" if known else " · 항목 기준"
+        if self._file_active:
+            speed = sum(self._file_speeds.values())
+            detail = f"수신 {format_bytes(received)}"
+            if known:
+                detail += f" / {format_bytes(size)}"
+            detail += f" · {format_bytes(speed)}/s"
+            if known and speed and not (self._batch_cancelled or self._batch_failed):
+                seconds = max(0, int((size - received) / speed))
+                detail += f" · 약 {seconds // 60}분 {seconds % 60}초 남음"
+            elif len(self._file_active) == 1 and speed:
+                index = next(iter(self._file_active))
+                if index in self._file_sizes:
+                    remaining = self._file_sizes[index] - self._file_received.get(index, 0)
+                    seconds = max(0, int(remaining / speed))
+                    detail += f" · 현재 파일 약 {seconds // 60}분 {seconds % 60}초 남음"
+            self.progress_label.setText(detail)
         self.batch_progress_label.setText(label)
 
     def _reset_batch_progress(self, total: int) -> None:
@@ -1230,6 +1408,10 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
 
     def _set_busy(self, busy: bool) -> None:
+        transferring = busy and isinstance(self.worker, FileBatchThread)
+        self.file_input_heading.setVisible(not transferring)
+        self.file_urls.setVisible(not transferring)
+        self.cancel_button.setText("전체 중지" if transferring else "취소")
         self.video_history_clear_button.setEnabled(not busy)
         self.file_history_clear_button.setEnabled(not busy)
         self.probe_button.setEnabled(not busy)

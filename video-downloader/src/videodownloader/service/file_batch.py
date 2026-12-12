@@ -4,6 +4,7 @@ import threading
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from urllib.parse import urlsplit
 
 from videodownloader.config import FileDownloadConfig
 from videodownloader.engine.http_file import FilenameRegistry, HttpFileEngine, SpaceReservation
@@ -31,12 +32,25 @@ class FileBatchService:
         self.history = history
         self._cancel_requested = threading.Event()
         self._engines_lock = threading.Lock()
-        self._active_engines: set[HttpFileEngine] = set()
+        self._active_engines: dict[int, HttpFileEngine] = {}
+        self._reconnect: set[int] = set()
+
+    def control_item(self, index: int, *, reconnect: bool) -> bool:
+        with self._engines_lock:
+            engine = self._active_engines.get(index)
+            if engine is None or self._cancel_requested.is_set():
+                return False
+            if reconnect:
+                self._reconnect.add(index)
+            else:
+                self._reconnect.discard(index)
+        engine.cancel()
+        return True
 
     def cancel(self) -> None:
         self._cancel_requested.set()
         with self._engines_lock:
-            engines = tuple(self._active_engines)
+            engines = tuple(self._active_engines.values())
         for engine in engines:
             engine.cancel()
 
@@ -56,7 +70,11 @@ class FileBatchService:
             return summary
 
         try:
-            completed = self.history.completed_paths() if resume else {}
+            completed = (
+                self.history.completed_paths({url_fingerprint(url) for url in urls})
+                if resume
+                else {}
+            )
         except OSError as exc:
             completed = {}
             summary.warnings.append(f"파일 이력을 읽을 수 없어 재개를 건너뜁니다: {exc}")
@@ -65,7 +83,7 @@ class FileBatchService:
         save_dir.mkdir(parents=True, exist_ok=True)
         registry = FilenameRegistry(save_dir)
         space = SpaceReservation(save_dir)
-        queue: deque[tuple[int, str]] = deque()
+        queue: dict[str, deque[tuple[int, str]]] = {}
 
         for index, url in enumerate(urls, start=1):
             if url_fingerprint(url) in completed:
@@ -81,7 +99,8 @@ class FileBatchService:
                     ),
                 )
             else:
-                queue.append((index, url))
+                host = (urlsplit(url).hostname or "").rstrip(".")
+                queue.setdefault(host, deque()).append((index, url))
 
         executor = ThreadPoolExecutor(
             max_workers=self.settings.concurrency,
@@ -112,7 +131,6 @@ class FileBatchService:
                             message=f"파일 다운로드 중 예상하지 못한 오류가 발생했습니다: {exc}",
                         )
                     if result.error_kind == ErrorKind.CANCELLED:
-                        summary.cancelled = True
                         summary.cancelled_items += 1
                         status = BatchItemStatus.CANCELLED
                     elif result.success:
@@ -135,9 +153,7 @@ class FileBatchService:
                         BatchItemEvent(index, total, url, status, result),
                     )
 
-                if self._cancel_requested.is_set():
-                    summary.cancelled = True
-                else:
+                if not self._cancel_requested.is_set():
                     self._fill_active(
                         executor,
                         active,
@@ -159,7 +175,7 @@ class FileBatchService:
         self,
         executor: ThreadPoolExecutor,
         active: dict[Future[DownloadResult], tuple[int, str]],
-        queue: deque[tuple[int, str]],
+        queue: dict[str, deque[tuple[int, str]]],
         total: int,
         registry: FilenameRegistry,
         space: SpaceReservation,
@@ -171,11 +187,25 @@ class FileBatchService:
             and len(active) < self.settings.concurrency
             and not self._cancel_requested.is_set()
         ):
-            index, url = queue.popleft()
+            busy = {(urlsplit(url).hostname or "").rstrip(".") for _, url in active.values()}
+            host = min(
+                (key for key in queue if key not in busy),
+                key=lambda key: queue[key][0][0],
+                default=None,
+            )
+            if host is None:
+                break
+            index, url = queue[host].popleft()
+            if not queue[host]:
+                del queue[host]
+            engine = HttpFileEngine(self.settings, registry, space)
+            with self._engines_lock:
+                self._active_engines[index] = engine
             if on_item_start is not None:
                 on_item_start(index, total, url)
             future = executor.submit(
                 self._download_one,
+                engine,
                 index,
                 total,
                 url,
@@ -187,6 +217,7 @@ class FileBatchService:
 
     def _download_one(
         self,
+        engine: HttpFileEngine,
         index: int,
         total: int,
         url: str,
@@ -194,21 +225,30 @@ class FileBatchService:
         space: SpaceReservation,
         on_progress: FileProgressCallback | None,
     ) -> DownloadResult:
-        engine = HttpFileEngine(self.settings, registry, space)
-        with self._engines_lock:
-            self._active_engines.add(engine)
-        if self._cancel_requested.is_set():
-            engine.cancel()
-
         def progress(payload: dict[str, object]) -> None:
             if on_progress is not None:
                 on_progress({**payload, "index": index, "total": total, "url": url})
 
         try:
-            return engine.download(Job(url=url, mode="file"), on_progress=progress)
+            while True:
+                if self._cancel_requested.is_set():
+                    engine.cancel()
+                result = engine.download(Job(url=url, mode="file"), on_progress=progress)
+                with self._engines_lock:
+                    if (
+                        result.error_kind != ErrorKind.CANCELLED
+                        or index not in self._reconnect
+                        or self._cancel_requested.is_set()
+                    ):
+                        return result
+                    self._reconnect.remove(index)
+                    engine = HttpFileEngine(self.settings, registry, space)
+                    self._active_engines[index] = engine
+                progress({"phase": "reconnecting"})
         finally:
             with self._engines_lock:
-                self._active_engines.discard(engine)
+                self._active_engines.pop(index, None)
+                self._reconnect.discard(index)
 
     @staticmethod
     def _notify(callback: ItemFinishedCallback | None, event: BatchItemEvent) -> None:

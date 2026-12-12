@@ -42,15 +42,15 @@ class FileHistoryStore:
         """Clear history only; keep completed and partial downloads."""
         self.path.unlink(missing_ok=True)
 
-    def completed_paths(self) -> dict[str, Path]:
+    def completed_paths(self, requested: set[str] | None = None) -> dict[str, Path]:
         if not self.path.is_file():
             return {}
         completed: dict[str, Path] = {}
-        with self.path.open("r", encoding="utf-8") as history_file:
+        with self.path.open("rb") as history_file:
             for line in history_file:
                 try:
                     payload = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     continue
                 if not isinstance(payload, dict):
                     continue
@@ -58,6 +58,8 @@ class FileHistoryStore:
                 output_text = payload.get("output_path")
                 size = payload.get("size")
                 if not isinstance(url_hash, str) or not isinstance(output_text, str):
+                    continue
+                if requested is not None and url_hash not in requested:
                     continue
                 if isinstance(size, bool) or not isinstance(size, int):
                     continue

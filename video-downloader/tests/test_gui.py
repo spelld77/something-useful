@@ -232,6 +232,31 @@ class GuiTests(unittest.TestCase):
         self.assertIn("실패 1", window.batch_log.toPlainText())
         self.assertNotIn("secret", window.batch_log.toPlainText())
 
+    def test_file_progress_weights_bytes_and_excludes_stalled_speed(self) -> None:
+        window = MainWindow(Settings())
+        self.addCleanup(window.close)
+        urls = ("https://a.test/small", "https://b.test/big?token=secret")
+        window._prepare_file_table(urls)
+        window._reset_batch_progress(2)
+        for index, size in ((1, 10), (2, 990)):
+            window._file_item_started(index, 2, urls[index - 1])
+            window._file_progress_changed(
+                dict(index=index, total_bytes=size, downloaded_bytes=0, speed_bytes=100, percent=0)
+            )
+        window.file_table.selectRow(1)
+        self.assertTrue(window.file_reconnect_button.isEnabled())
+        window._file_item_finished(BatchItemEvent(1, 2, urls[0], BatchItemStatus.SUCCEEDED))
+        self.assertEqual(window.progress_bar.value(), 1)
+        self.assertIn("남음", window.progress_label.text())
+        window._file_activity[2] -= 6
+        window._check_file_stalls()
+        self.assertNotIn("남음", window.progress_label.text())
+        self.assertIn("수신 없음", window.file_log.toPlainText())
+        self.assertNotIn("secret", window.file_log.toPlainText())
+        window._file_item_finished(BatchItemEvent(2, 2, urls[1], BatchItemStatus.CANCELLED))
+        self.assertFalse(window.file_stop_button.isEnabled())
+        self.assertEqual(window.progress_bar.value(), 1)
+
     def test_file_batch_table_tracks_progress_and_failed_retry_urls(self) -> None:
         window = MainWindow(Settings())
         self.addCleanup(window.close)
