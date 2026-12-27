@@ -1385,16 +1385,23 @@ class MainWindow(QMainWindow):
             idle_seconds = int(progress.get("idle_seconds") or 0)
             status = f"응답 대기 {idle_seconds}초"
         elif phase == "slow":
-            status = "저속 연결 · 서버 응답 확인 필요"
+            status = "저속 · 전송 유지"
         elif phase == "retrying":
             retry_in = progress.get("retry_in_seconds")
             suffix = f" · {retry_in}초 후" if retry_in is not None else ""
             status = f"재시도 대기 ({attempt}/{max_attempts}){suffix}"
         else:
             status = "받는 중"
+        if progress.get("report_speed"):
+            self._log_transfer(index, f"연결 후 첫 속도 측정 · {progress.get('speed', '-')}")
         if phase == "slow" and index not in self._file_slow:
             self._file_slow.add(index)
-            self._log_transfer(index, f"30초 이상 저속 · {progress.get('speed', '-')}")
+            threshold = format_bytes(float(progress.get("slow_threshold") or 0))
+            reason = progress.get("recovery_blocked") or "전송 유지"
+            self._log_transfer(
+                index,
+                f"30초 이상 저속 · {progress.get('speed', '-')} (기준 {threshold}/s) · {reason}",
+            )
         if phase in {"waiting", "retrying", "restart", "reconnecting"}:
             self._log_transfer(index, f"{status} {progress.get('reason', '')}".strip())
         filename = str(progress.get("filename") or "")

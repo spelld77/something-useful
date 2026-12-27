@@ -7,7 +7,12 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from urllib.parse import urlsplit
 
 from videodownloader.config import FileDownloadConfig
-from videodownloader.engine.http_file import FilenameRegistry, HttpFileEngine, SpaceReservation
+from videodownloader.engine.http_file import (
+    FilenameRegistry,
+    HostSpeed,
+    HttpFileEngine,
+    SpaceReservation,
+)
 from videodownloader.models import DownloadResult, ErrorKind, Job
 from videodownloader.service.batch import (
     BatchItemEvent,
@@ -34,6 +39,7 @@ class FileBatchService:
         self._engines_lock = threading.Lock()
         self._active_engines: dict[int, HttpFileEngine] = {}
         self._reconnect: set[int] = set()
+        self._host_speeds: dict[str, HostSpeed] = {}
 
     def control_item(self, index: int, *, reconnect: bool) -> bool:
         with self._engines_lock:
@@ -65,6 +71,7 @@ class FileBatchService:
         on_progress: FileProgressCallback | None = None,
     ) -> BatchSummary:
         total = len(urls)
+        self._host_speeds.clear()
         summary = BatchSummary(total=total)
         if self._cancel_requested.is_set():
             summary.cancelled = True
@@ -199,7 +206,8 @@ class FileBatchService:
             index, url = queue[host].popleft()
             if not queue[host]:
                 del queue[host]
-            engine = HttpFileEngine(self.settings, registry, space)
+            host_speed = self._host_speeds.setdefault(host, HostSpeed())
+            engine = HttpFileEngine(self.settings, registry, space, host_speed=host_speed)
             with self._engines_lock:
                 self._active_engines[index] = engine
             if on_item_start is not None:
@@ -207,6 +215,7 @@ class FileBatchService:
             future = executor.submit(
                 self._download_one,
                 engine,
+                host_speed,
                 index,
                 total,
                 url,
@@ -219,6 +228,7 @@ class FileBatchService:
     def _download_one(
         self,
         engine: HttpFileEngine,
+        host_speed: HostSpeed,
         index: int,
         total: int,
         url: str,
@@ -243,7 +253,7 @@ class FileBatchService:
                     ):
                         return result
                     self._reconnect.remove(index)
-                    engine = HttpFileEngine(self.settings, registry, space)
+                    engine = HttpFileEngine(self.settings, registry, space, host_speed=host_speed)
                     self._active_engines[index] = engine
                 progress({"phase": "reconnecting"})
         finally:

@@ -29,7 +29,9 @@ from videodownloader.storage.history import url_fingerprint
 CHUNK_SIZE = 256 * 1024
 PROGRESS_EMIT_INTERVAL_SECONDS = 0.25
 SLOW_SECONDS = 30.0
-SLOW_BYTES_PER_SECOND = 32 * 1024
+SLOW_BYTES_PER_SECOND = 128 * 1024
+MAX_SLOW_THRESHOLD = 1024 * 1024
+SPEED_WINDOW_SECONDS = 5.0
 INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 RESERVED_NAMES = {
     "CON",
@@ -143,6 +145,19 @@ class SpaceReservation:
             self._reserved = max(0, self._reserved - required)
 
 
+class HostSpeed:
+    """Shared by sequential transfers from one host within a batch."""
+
+    def __init__(self) -> None:
+        self.reference = 0.0
+
+    def threshold(self, speed: float, elapsed: float) -> float:
+        # Ignore short startup bursts when learning the normal transfer rate.
+        if elapsed >= SPEED_WINDOW_SECONDS:
+            self.reference = max(self.reference, speed)
+        return min(MAX_SLOW_THRESHOLD, max(SLOW_BYTES_PER_SECOND, self.reference / 5))
+
+
 class HttpFileEngine:
     def __init__(
         self,
@@ -151,11 +166,14 @@ class HttpFileEngine:
         space: SpaceReservation,
         *,
         sleep: Callable[[float], None] = time.sleep,
+        host_speed: HostSpeed | None = None,
     ) -> None:
         self.settings = settings
         self.registry = registry
         self.space = space
         self.sleep = sleep
+        self._host_speed = host_speed or HostSpeed()
+        self._slow_retry_used = False
         self._cancel_requested = threading.Event()
         self._response_lock = threading.Lock()
         self._response: object | None = None
@@ -205,6 +223,7 @@ class HttpFileEngine:
         output_path: Path | None = None
         opener = build_opener()
         attempts = self.settings.retries + 1
+        self._slow_retry_used = False
         last_result: DownloadResult | None = None
 
         attempt = 1
@@ -264,6 +283,10 @@ class HttpFileEngine:
                         error_kind=ErrorKind.SIZE_MISMATCH,
                         message="요청하지 않은 부분 응답을 받아 중단했습니다.",
                     )
+                if status == 200 and "Range" in headers:
+                    self._emit_progress(
+                        on_progress, phase="restart", reason="서버가 전체 파일을 다시 보냄"
+                    )
                 if append and not self._valid_partial_response(response, resume_size, metadata):
                     self._emit_progress(on_progress, phase="restart", reason="이어받기 범위 불일치")
                     part_path.unlink(missing_ok=True)
@@ -308,6 +331,17 @@ class HttpFileEngine:
                         # A restart must never pair old bytes with the new validator.
                         part_path.unlink(missing_ok=True)
                     self._write_metadata(metadata_path, metadata)
+                    ranges = response.headers.get("Accept-Ranges", "").strip().lower()
+                    if not self.settings.resume_partial:
+                        recovery_blocked = "이어받기 설정 꺼짐"
+                    elif not self._resume_validator(metadata) or not (append or ranges == "bytes"):
+                        recovery_blocked = "서버의 안전한 이어받기 지원을 확인할 수 없음"
+                    elif self._slow_retry_used:
+                        recovery_blocked = "이미 저속 자동 재연결 1회 사용"
+                    elif attempt >= attempts:
+                        recovery_blocked = "남은 재시도 횟수 없음"
+                    else:
+                        recovery_blocked = ""
                     self._emit_progress(
                         on_progress,
                         phase="transfer",
@@ -327,12 +361,8 @@ class HttpFileEngine:
                         attempt=attempt,
                         max_attempts=attempts,
                         on_written=written,
-                        recover_slow=(
-                            attempt == 1
-                            and attempts > 1
-                            and bool(self._resume_validator(metadata))
-                            and response.headers.get("Accept-Ranges", "").lower() == "bytes"
-                        ),
+                        recover_slow=not recovery_blocked,
+                        recovery_blocked=recovery_blocked,
                     )
                 finally:
                     with suppress(OSError):
@@ -442,6 +472,7 @@ class HttpFileEngine:
         max_attempts: int,
         on_written: Callable[[int], None] | None = None,
         recover_slow: bool = False,
+        recovery_blocked: str = "",
     ) -> DownloadResult:
         downloaded = initial_size
         started = time.monotonic()
@@ -450,6 +481,7 @@ class HttpFileEngine:
         last_reported_bytes = initial_size
         samples: deque[tuple[float, int]] = deque([(started, initial_size)])
         slow_since: float | None = None
+        initial_speed_reported = False
         mode = "ab" if append else "wb"
         try:
             with part_path.open(mode) as output:
@@ -506,31 +538,44 @@ class HttpFileEngine:
                     ):
                         continue
                     samples.append((now, downloaded))
-                    while len(samples) > 2 and samples[1][0] <= now - 5.0:
+                    while len(samples) > 2 and samples[1][0] <= now - SPEED_WINDOW_SECONDS:
                         samples.popleft()
-                    speed_value = (downloaded - samples[0][1]) / max(0.001, now - samples[0][0])
-                    if speed_value < SLOW_BYTES_PER_SECOND:
+                    elapsed = max(0.001, now - samples[0][0])
+                    speed_value = (downloaded - samples[0][1]) / elapsed
+                    threshold = self._host_speed.threshold(speed_value, elapsed)
+                    if speed_value < threshold:
                         slow_since = slow_since if slow_since is not None else now
                     else:
                         slow_since = None
                     slow = slow_since is not None and now - slow_since >= SLOW_SECONDS
-                    if slow and recover_slow and (total_bytes is None or downloaded < total_bytes):
-                        return DownloadResult(
-                            False,
-                            error_kind=ErrorKind.NETWORK_TRANSIENT,
-                            message="장시간 저속 연결을 이어받기로 한 번 복구합니다.",
-                        )
                     remaining = (
                         max(0, total_bytes - downloaded) if total_bytes is not None else None
                     )
+                    near_end = remaining is not None and remaining <= speed_value * 15
+                    if slow and recover_slow and not near_end:
+                        self._slow_retry_used = True
+                        return DownloadResult(
+                            False,
+                            error_kind=ErrorKind.NETWORK_TRANSIENT,
+                            message=(
+                                f"{int(SLOW_SECONDS)}초 이상 저속 · {format_bytes(speed_value)}/s "
+                                f"(기준 {format_bytes(threshold)}/s) · 자동 재연결"
+                            ),
+                        )
                     eta = (
                         int(remaining / speed_value)
                         if remaining is not None and speed_value
                         else None
                     )
+                    report_speed = not initial_speed_reported and elapsed >= SPEED_WINDOW_SECONDS
+                    if report_speed:
+                        initial_speed_reported = True
                     self._emit_progress(
                         on_progress,
                         phase="slow" if slow else "downloading",
+                        report_speed=report_speed,
+                        slow_threshold=threshold,
+                        recovery_blocked="완료 임박" if near_end else recovery_blocked,
                         filename=output_path.name,
                         downloaded_bytes=downloaded,
                         total_bytes=total_bytes,
@@ -546,7 +591,7 @@ class HttpFileEngine:
                     last_reported_bytes = downloaded
                 if downloaded != last_reported_bytes:
                     now = time.monotonic()
-                    while len(samples) > 2 and samples[1][0] <= now - 5.0:
+                    while len(samples) > 2 and samples[1][0] <= now - SPEED_WINDOW_SECONDS:
                         samples.popleft()
                     speed_value = (downloaded - samples[0][1]) / max(0.001, now - samples[0][0])
                     remaining = (
